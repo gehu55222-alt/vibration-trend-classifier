@@ -12,21 +12,31 @@ Method (levels in log10, which fits amplitudes spanning orders of
 magnitude):
   1. Active vs inactive: readings far below the operating level (a low
      floor logged during inactive periods) are inactive. A lone low
-     reading is a sensor glitch and still counts as active; a run of
-     >= 2 low readings is an inactive period.
+     reading is a sensor glitch and still counts as active; a short run
+     of low readings is an inactive period. A LONG run of low readings
+     is a regime (a baseline before a large step), not inactivity, so
+     it stays active; only a run whose values sit near an absolute
+     floor (100x below the operating level) is inactive regardless of
+     length.
   2. Rules A / B: < 15 active readings, or an active span < 14 days,
      is insufficient_data, regardless of shape.
-  3. A running median (window 3) over the active log-values removes
+  3. Rule C: a departure seen only in the last 2-5 elevated active
+     readings, with under 7 days from the departure midpoint to the
+     end, and no earlier sustained elevation, is insufficient_data
+     (too little to confirm). Checked before the spike and rise logic,
+     because a tail-only departure leaves the end level at baseline.
+  4. A running median (window 3) over the active log-values removes
      isolated glitches for level analysis.
-  4. Spike first: a peak that stands well above the levels just before
+  5. Spike first: a peak that stands well above the levels just before
      and just after it, with the after-level back near the before-level,
      is a spike_recovery; its onset is where the rise to the peak begins.
-  5. Otherwise a sustained end elevation is a rise or a step: the onset
-     is where the level first crosses base + 20% of the total rise, and
-     a still-climbing tail means sustained_rise, a flat tail step_stable.
-  6. Rule C: a departure seen only in the last 2-5 elevated active
-     readings, with under 7 days from the departure midpoint to the
-     end, is insufficient_data (too little to confirm).
+  6. Otherwise a sustained end elevation is a rise or a step. The
+     onset is where the level first crosses a low line above baseline
+     (base + a small fixed log increment, capped at 10% of the total
+     rise for a gradual rise; the midpoint for a step), sustained for
+     the next several readings, so the start of a slow climb is caught
+     instead of a point far up the slope. A still-climbing tail means
+     sustained_rise, a flat tail step_stable.
   7. Onset = midpoint between the last pre-departure active reading
      and the first elevated one (the true onset may fall in a gap).
 """
@@ -37,9 +47,22 @@ import os
 # A reading is "low" (floor / inactive) when it is this far below the
 # operating level (75th percentile of the values).
 FLOOR_FRAC = 0.2
+# A low run this long is a regime (a baseline), not an inactive period,
+# unless its values sit near an absolute floor (see FLOOR_ABS).
+LONG_RUN = 30
+# A low run is inactive regardless of length when every value in it is
+# this far below the operating level (a true sensor floor).
+FLOOR_ABS = 0.01
 # A sustained end elevation is significant when the log10 level moves by
 # at least this (about a 20% rise).
 SIG = 0.08
+# Onset line for a gradual rise: base plus this log10 increment (about a
+# 2% rise), so the start of a slow climb is caught. Capped at 10% of the
+# total rise, so a small rise uses an even lower line. Raised above the
+# baseline noise (a multiple of the first quarter's robust spread), so a
+# noisy baseline cannot trigger an early onset.
+ONSET_INC = 0.01
+ONSET_NOISE_MULT = 6.0
 # A spike's peak must stand this far above the levels around it.
 SPIKE_PEAK = 0.18
 SPIKE_DROP = 0.15
@@ -94,10 +117,15 @@ def classify(t, v):
     lv = [math.log10(x) if x > 0 else -12.0 for x in v]
 
     # ---- active vs inactive ----
+    # A low run is inactive when it is short, or when its values sit near
+    # an absolute floor. A long run at a consistent level is a regime
+    # (e.g. the baseline before a large step) and stays active: deleting
+    # it would erase the baseline and make a big step look like no change.
     op = _quantile(v, 0.75)
     if op <= 0:
         op = max(v) if v else 1.0
     thresh = FLOOR_FRAC * op
+    floor_abs = FLOOR_ABS * op
     low = [x < thresh for x in v]
     active = [True] * n
     i = 0
@@ -108,7 +136,12 @@ def classify(t, v):
         j = i
         while j < n and low[j]:
             j += 1
-        if j - i >= 2:
+        run_len = j - i
+        run_max = max(v[i:j])
+        # A lone low reading is a glitch and stays active; a run is
+        # inactive when it is short, or when its values sit near an
+        # absolute floor.
+        if run_len >= 2 and (run_len < LONG_RUN or run_max < floor_abs):
             for k in range(i, j):
                 active[k] = False
         i = j
@@ -125,6 +158,36 @@ def classify(t, v):
         return {"label": "insufficient_data", "onset_time": None}
 
     ls = _med3(la)
+
+    # ---- baseline (low quantile of the first half) ----
+    half = max(6, na // 2)
+    base = _quantile(ls[:half], 0.25)
+
+    # ---- rule C (checked first): departure only in the tail ----
+    # A trailing run of 2-5 elevated readings, with under 7 days from
+    # the departure midpoint to the end and no earlier sustained
+    # elevation, is too little to confirm. This must run before the
+    # rise logic: with only a few elevated readings the end level stays
+    # at baseline, so the rise test below would say no_change.
+    elev = base + SIG
+    run_start = na
+    while run_start > 0 and ls[run_start - 1] > elev:
+        run_start -= 1
+    run_len = na - run_start
+    if 2 <= run_len <= 5 and run_start > 0:
+        mid = _onset_mid(ta, run_start)
+        if ta[-1] - mid < 7.0:
+            # No earlier sustained elevation: no run of >= 3 readings
+            # above the line before the tail.
+            earlier = False
+            c = 0
+            for x in ls[:run_start]:
+                c = c + 1 if x > elev else 0
+                if c >= 3:
+                    earlier = True
+                    break
+            if not earlier:
+                return {"label": "insufficient_data", "onset_time": None}
 
     # ---- spike check (peak-anchored, local) ----
     # A genuine spike peaks well above the level before it and recovers
@@ -150,10 +213,7 @@ def classify(t, v):
                     "onset_time": _onset_mid(ta, dep)}
 
     # ---- levels for rise / step / no_change ----
-    # Baseline: a low quantile of the first half, so a brief restart
-    # transient at the start cannot inflate it. End: median of the tail.
-    half = max(6, na // 2)
-    base = _quantile(ls[:half], 0.25)
+    # End: median of the tail.
     end = end_level
     rise_end = end - base
 
@@ -181,10 +241,21 @@ def classify(t, v):
     # back within a few readings) or a noisy patch before the real
     # departure cannot trigger an early onset. Crossings that fail the
     # test are skipped and the search continues.
-    # The line sits low (10% of the rise) for a gradual rise, so the
-    # start of the climb is caught; it sits at the midpoint (50%) for a
-    # step, so pre-step noise below the new plateau cannot trigger it.
-    thr = base + (0.1 if is_rise else 0.5) * rise_end
+    # The line sits low for a gradual rise (base + a small fixed log
+    # increment, at most 10% of the total rise, but above the baseline
+    # noise), so the start of a slow climb is caught instead of a point
+    # far up the slope, while a noisy baseline cannot trigger an early
+    # onset; it sits at the midpoint (50%) for a step, so pre-step noise
+    # below the new plateau cannot trigger it.
+    if is_rise:
+        q = max(6, na // 4)
+        bq = ls[:q]
+        bmed = _median(bq)
+        sigma = 1.4826 * _median([abs(x - bmed) for x in bq])
+        thr = base + min(0.1 * rise_end,
+                         max(ONSET_INC, ONSET_NOISE_MULT * sigma))
+    else:
+        thr = base + 0.5 * rise_end
     dep = None
     i = 0
     while i < na:
